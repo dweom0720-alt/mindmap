@@ -68,7 +68,7 @@ const FILLS = [['auto', '자동'], ['tint', '연하게'], ['solid', '진하게']
 const STYLE_DEFAULT = {
   numbering: 'none', rollup: false, optIn: true, bg: 'plain', shape: 'auto', fill: 'auto', shadow: false,
   lineShape: 'curve', lineWidth: 'normal', lineDash: 'solid', lineColor: 'branch', taper: true,
-  font: 'auto', fontScale: 'm', spacing: 'normal',
+  font: 'auto', fontScale: 'm', spacing: 'normal', levels: true,
 };
 const PRESETS = [
   { key: 'classic', name: '클래식', s: { shape: 'auto', fill: 'auto', lineShape: 'curve', lineWidth: 'normal', lineDash: 'solid', lineColor: 'branch', taper: true, font: 'auto', shadow: false } },
@@ -369,11 +369,12 @@ function fontFor(depth, layout, n, style) {
   let size;
   if (n.fs) size = n.fs;
   else {
-    let base = depth === 0 ? 18 : depth === 1 ? (layout === 'org' ? 15 : 16) : 14;
+    const lv = style.levels !== false;
+    let base = depth === 0 ? 18 : depth === 1 ? (layout === 'org' ? 15 : 16) : !lv ? 14 : depth === 2 ? 14 : depth === 3 ? 13 : 12;
     if (n.size === 's') base -= 2; else if (n.size === 'l') base += depth === 0 ? 5 : 3;
     size = Math.round(base * (SCALE[style.fontScale] || 1) * (F.scale || 1));
   }
-  let weight = depth <= 1 ? 700 : 400;
+  let weight = depth <= 1 ? 700 : style.levels !== false && depth === 2 ? 500 : 400;
   if (n.bold === true) weight = 700; else if (n.bold === false) weight = 400;
   const italic = !!n.italic;
   return { font: `${italic ? 'italic ' : ''}${weight} ${size}px ${fam}`, size, lh: Math.round(size * 1.42), weight, italic, fam };
@@ -439,6 +440,12 @@ function computeLayout(map) {
       else if (shape === 'card') fill = 'white';
       else if (BOXY.has(shape)) fill = style.fill !== 'auto' ? style.fill : (layout === 'timeline' && depth === 1 ? 'solid' : 'tint');
       else fill = 'none';
+    }
+    // 상위·하위 구분: 자동 채우기면 아래 단계일수록 연하게
+    e.tintOp = null; e.lvOff = style.levels === false;
+    if (style.levels !== false && (!n.fill || n.fill === 'auto') && depth >= 2) {
+      if (fill === 'solid') fill = depth === 2 ? 'tint' : 'white';
+      else if (fill === 'tint' && depth >= 3) e.tintOp = .06;
     }
     e.fill = fill;
     const f = fontFor(depth, layout, n, style);
@@ -860,7 +867,16 @@ function textColorFor(e) {
   if (e.depth === 0) return e.fill === 'solid' ? T.rootInk : T.ink;
   if (e.fill === 'solid') return T.dark ? T.bg : '#FFFFFF';
   if (e.depth === 1 && ['line', 'card', 'none'].includes(e.shape)) return e.color;
-  return e.depth === 1 ? T.ink : T.ink2;
+  if (e.depth === 1) return T.ink;
+  if (e.lvOff) return T.ink2;
+  if (e.depth === 2) return mixHex(e.color, T.muted, .45);
+  return T.dark ? T.ink2 : T.muted;
+}
+function mixHex(a, b, t) {
+  const p = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  if (!/^#[0-9a-f]{6}$/i.test(a) || !/^#[0-9a-f]{6}$/i.test(b)) return a;
+  const x = p(a), y = p(b);
+  return '#' + x.map((v, i) => Math.round(v * (1 - t) + y[i] * t).toString(16).padStart(2, '0')).join('');
 }
 
 function nodeSVG(e, map, opts = {}) {
@@ -893,7 +909,7 @@ function nodeSVG(e, map, opts = {}) {
   } else {
     const color = isRoot ? (n.color != null ? e.color : T.root) : e.color;
     let fill = 'none', fop = '';
-    if (e.fill === 'tint') { fill = color; fop = ` fill-opacity="${T.dark ? .24 : .13}"`; }
+    if (e.fill === 'tint') { fill = color; fop = ` fill-opacity="${e.tintOp ?? (T.dark ? .24 : .13)}"`; }
     else if (e.fill === 'solid') fill = color;
     else if (e.fill === 'white') fill = T.surface;
     let bmode = n.border || 'auto';
@@ -901,7 +917,9 @@ function nodeSVG(e, map, opts = {}) {
     let stroke = 'none', sw = n.bw ?? (e.shape === 'box' ? 1.6 : 1.3), dash = '';
     if (bmode === 'card') { stroke = T.line; sw = n.bw ?? 1; }
     else if (bmode !== 'none') { stroke = color; dash = DASH[bmode] || ''; }
-    s += shapeEl(e.shape, e.x, e.y, e.w, e.h, `fill="${fill}"${fop} stroke="${stroke}" stroke-width="${sw}"${dash ? ` stroke-dasharray="${dash}"` : ''}${shadow}`);
+    let sop = '';
+    if (!e.lvOff && e.depth >= 2 && (!n.border || n.border === 'auto') && bmode !== 'card') sop = ` stroke-opacity="${e.depth === 2 ? .75 : .5}"`;
+    s += shapeEl(e.shape, e.x, e.y, e.w, e.h, `fill="${fill}"${fop} stroke="${stroke}"${sop} stroke-width="${sw}"${dash ? ` stroke-dasharray="${dash}"` : ''}${shadow}`);
     if (e.shape === 'card') s += `<rect x="${e.x}" y="${e.y}" width="${e.w}" height="5" rx="2.5" fill="${color}"/>`;
     if (sel) s += shapeEl(e.shape, e.x - 4, e.y - 4, e.w + 8, e.h + 8, `fill="none" stroke="${T.gold}" stroke-width="2.5"`);
   }
@@ -2052,6 +2070,7 @@ function openStyleSheet() {
     <div class="sh-sec"><div class="sh-label">가지 모양</div><div class="chips sm">${SHAPES.map(([k, l]) => `<button class="chip${st.shape === k ? ' on' : ''}" data-mshape="${k}">${shapeIcon(k)}${l}</button>`).join('')}</div></div>
     <div class="sh-sec"><div class="sh-label">채우기</div>${chipRow('mfill', st.fill, FILLS)}</div>
     <div class="sh-sec"><div class="toggle-row"><span>그림자</span><button class="switch${st.shadow ? ' on' : ''}" id="tgMShadow" aria-label="그림자"></button></div>
+      <div class="toggle-row"><span>상위·하위 단계 구분 (아래로 갈수록 글자 작게·색 연하게)</span><button class="switch${st.levels !== false ? ' on' : ''}" id="tgLevels" aria-label="단계 구분"></button></div>
       <div class="toggle-row"><span>같은 단계 도형은 글자 수와 상관없이 크기 똑같이</span><button class="switch${st.uniform ? ' on' : ''}" id="tgUniform" aria-label="크기 똑같이"></button></div></div>
     ${H('배치·기타')}
     <div class="sh-sec"><div class="sh-label">가지 간격</div>${seg('spc', st.spacing, [['tight', '좁게'], ['normal', '보통'], ['wide', '넓게']])}</div>
@@ -2072,6 +2091,7 @@ function openStyleSheet() {
   $('#tgTaper').onclick = () => setS({ taper: !st.taper });
   $('#tgMShadow').onclick = () => setS({ shadow: !st.shadow });
   $('#tgUniform').onclick = () => setS({ uniform: !st.uniform }, true);
+  $('#tgLevels').onclick = () => setS({ levels: st.levels === false }, true);
   $('#tgRollup').onclick = () => setS({ rollup: !st.rollup });
   bindThemePicker(openStyleSheet);
   $('#clearAll').onclick = () => { mutate(() => { (function w(n) { for (const k of STYLE_KEYS) if (k !== 'color') delete n[k]; n.children.forEach(w); })(m.root); }, { fit: true }); toast('개별 서식을 지웠습니다'); openStyleSheet(); };
