@@ -89,15 +89,15 @@ const Sync = {
     if (res.status === 401) { localStorage.removeItem('mm.gtoken'); const e = new Error('다시 로그인이 필요합니다'); e.code = 401; throw e; }
     return res;
   },
-  async findFile() {
-    let id = localStorage.getItem('mm.gfile');
-    if (id) return id;
+  /* 같은 이름 파일을 모두 찾음 (두 기기가 동시에 처음 연결하면 파일이 2개 생길 수 있음) */
+  async listFiles() {
     const q = encodeURIComponent(`name='${Sync.FILE}' and trashed=false`);
-    const r = await Sync.api(`https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&fields=files(id,modifiedTime)&pageSize=5`);
+    const r = await Sync.api(`https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=createdTime&fields=files(id,modifiedTime,createdTime)&pageSize=20`);
     if (!r.ok) throw new Error('드라이브 파일을 찾지 못했습니다');
-    id = (await r.json()).files?.[0]?.id || null;
-    if (id) localStorage.setItem('mm.gfile', id);
-    return id;
+    return (await r.json()).files || [];
+  },
+  async trash(id) {
+    try { await Sync.api(`https://www.googleapis.com/drive/v3/files/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: '{"trashed":true}' }); } catch (e) { /* 무시 */ }
   },
   async download(id) {
     const r = await Sync.api(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`);
@@ -108,17 +108,19 @@ const Sync = {
   async upload(id, data) {
     const body = JSON.stringify(data);
     if (id) {
-      const r = await Sync.api(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
+      const r = await Sync.api(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media&fields=id,modifiedTime`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
       if (r.status === 404) { localStorage.removeItem('mm.gfile'); return Sync.upload(null, data); }
       if (!r.ok) throw new Error('드라이브에 올리지 못했습니다');
+      try { const j = await r.json(); if (j.modifiedTime) localStorage.setItem('mm.gmod', j.modifiedTime); } catch (e) { /* 무시 */ }
       return id;
     }
     const b = 'mmsync' + Date.now();
     const multi = `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: Sync.FILE, mimeType: 'application/json', description: '마인드맵 앱이 기기 간 동기화에 쓰는 파일입니다. 지우지 마세요.' })}\r\n--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${body}\r\n--${b}--`;
-    const r = await Sync.api('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${b}` }, body: multi });
+    const r = await Sync.api('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,modifiedTime', { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${b}` }, body: multi });
     if (!r.ok) throw new Error('드라이브에 파일을 만들지 못했습니다');
-    const nid = (await r.json()).id;
+    const j = await r.json(), nid = j.id;
     localStorage.setItem('mm.gfile', nid);
+    if (j.modifiedTime) localStorage.setItem('mm.gmod', j.modifiedTime);
     return nid;
   },
 
@@ -181,15 +183,34 @@ const Sync = {
     Sync.busy = true; Sync.set('busy');
     try {
       flushPending();
-      const id = await Sync.findFile();
-      const remote = id ? await Sync.download(id) : null;
+      const files = await Sync.listFiles();
+      const id = files[0]?.id || null;
+      const d0 = localStorage.getItem('mm.dirty'), dirty = !!d0;
+      // 드라이브 파일이 그대로이고 이 기기에서 고친 것도 없으면 받을 필요 없음
+      if (id && files.length === 1 && !dirty && id === localStorage.getItem('mm.gfile') && files[0].modifiedTime === localStorage.getItem('mm.gmod')) {
+        localStorage.setItem('mm.syncLast', String(Date.now()));
+        Sync.set('ok'); return;
+      }
+      if (id) localStorage.setItem('mm.gfile', id); else localStorage.removeItem('mm.gfile');
+      let remote = id ? await Sync.download(id) : null;
+      // 파일이 여러 개면 나머지 내용을 모두 합친 뒤 첫 파일 하나만 남김
+      const extra = files.slice(1);
+      for (const f of extra) {
+        const d = await Sync.download(f.id);
+        if (d) remote = remote ? Sync.merge({ maps: {}, tomb: {}, tpltomb: {}, tpl: [], ...d }, remote).out : d;
+      }
+      if (id) localStorage.setItem('mm.gfile', id);
+      if (extra.length && remote) remote = { ...remote, _force: 1 };
       // 새 기기의 손대지 않은 ‘사용법’ 예시 맵은 드라이브에 맵이 있으면 올리지 않음
       if (remote && Object.keys(remote.maps || {}).length) {
         for (const m of store.index()) { const f = store.get(m.id); if (f && f.sample) store.removeRaw(m.id); }
       }
       const res = Sync.merge(Sync.localData(), remote);
       Sync.apply(res);
-      if (res.pushUp || !id || !remote) await Sync.upload(remote ? id : null, { app: 'mindmap', v: 1, saved: Date.now(), ...res.out });
+      if (res.pushUp || !id || !remote || remote._force) await Sync.upload(remote ? id : null, { app: 'mindmap', v: 1, saved: Date.now(), ...res.out });
+      else if (id && files[0]?.modifiedTime) localStorage.setItem('mm.gmod', files[0].modifiedTime);
+      for (const f of extra) await Sync.trash(f.id);
+      if (localStorage.getItem('mm.dirty') === d0) localStorage.removeItem('mm.dirty');
       localStorage.setItem('mm.syncLast', String(Date.now()));
       Sync.set('ok');
     } catch (e) {
@@ -201,9 +222,26 @@ const Sync = {
   },
   changed() {
     if (!Sync.on()) return;
+    try { localStorage.setItem('mm.dirty', String(Date.now())); } catch (e) { /* 무시 */ }
     clearTimeout(Sync.timer);
-    if (!Sync.valid()) { Sync.set('need'); return; }
+    if (!Sync.valid()) { Sync.set('need'); Sync.armRenew(); return; }
     Sync.timer = setTimeout(Sync.run, 4000);
+  },
+  /* 브라우저는 사용자가 화면을 눌러야 로그인 창을 열 수 있어서, 만료되면 다음 터치 때 갱신 */
+  armRenew() {
+    if (Sync._armed || !Sync.on() || Sync.valid()) return;
+    Sync._armed = true;
+    const h = async (ev) => {
+      if (ev.target?.closest?.('#syncLine')) return; // 동기화 줄은 tap() 이 처리
+      document.removeEventListener('pointerup', h, true); document.removeEventListener('keydown', h, true);
+      Sync._armed = false;
+      if (!Sync.on() || Sync.valid() || Sync._renewing) return;
+      Sync._renewing = true;
+      try { Sync.set('busy'); await Sync.login(false); await Sync.run(); }
+      catch (e) { Sync.set('need'); Sync._renewFail = (Sync._renewFail || 0) + 1; if (Sync._renewFail < 3) setTimeout(Sync.armRenew, 60000); }
+      finally { Sync._renewing = false; }
+    };
+    document.addEventListener('pointerup', h, true); document.addEventListener('keydown', h, true);
   },
   async tap() {
     if (!Sync.on()) { openHomeMenu(); return; }
@@ -250,9 +288,16 @@ $('#syncLine').addEventListener('click', () => Sync.tap());
 document.addEventListener('visibilitychange', () => {
   if (!Sync.on()) return;
   if (document.hidden) { if (Sync.timer) { clearTimeout(Sync.timer); Sync.timer = null; if (Sync.valid()) Sync.run(); } }
-  else if (Sync.valid() && Date.now() - Sync.last() > 30000) Sync.run();
-  else Sync.set(Sync.valid() ? 'ok' : 'need');
+  else if (Sync.valid()) Sync.run();
+  else { Sync.set('need'); Sync.armRenew(); }
 });
+// 앱을 켜 둔 동안에도 다른 기기에서 고친 것을 받아옴 (바뀐 게 없으면 목록만 확인)
+setInterval(() => {
+  if (!Sync.on() || document.hidden || Sync.busy || state.editing || state.drag) return;
+  if (Sync.valid()) Sync.run(); else { Sync.set('need'); Sync.armRenew(); }
+}, 45000);
+window.addEventListener('online', () => { if (Sync.on() && Sync.valid()) Sync.run(); });
 setInterval(() => { if (state.view === 'home') Sync.set(Sync.st); }, 30000);
 Sync.set(Sync.on() ? (Sync.valid() ? 'busy' : 'need') : 'off');
 if (Sync.on() && Sync.valid()) Sync.run();
+else if (Sync.on()) Sync.armRenew();
