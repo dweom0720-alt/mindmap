@@ -57,6 +57,7 @@ const Sync = {
         client_id: Sync.clientId(), scope: Sync.SCOPE,
         callback: (r) => {
           if (r.error || !r.access_token) return rej(new Error(r.error_description || r.error || '로그인이 취소되었습니다'));
+          try { if (!google.accounts.oauth2.hasGrantedAllScopes(r, Sync.SCOPE)) return rej(new Error('구글 화면에서 ‘드라이브’ 권한에 체크해야 동기화됩니다. 다시 눌러 체크해 주세요')); } catch (e) { /* 무시 */ }
           saveJSON('mm.gtoken', { access: r.access_token, exp: Date.now() + (+r.expires_in || 3600) * 1000 });
           res();
         },
@@ -85,8 +86,21 @@ const Sync = {
   /* ---------- 드라이브 API ---------- */
   async api(url, opt = {}) {
     const t = Sync.token();
-    const res = await fetch(url, { ...opt, headers: { ...(opt.headers || {}), Authorization: `Bearer ${t.access}` } });
+    if (!t || !t.access) { const e = new Error('다시 로그인이 필요합니다'); e.code = 401; throw e; }
+    let res;
+    try { res = await fetch(url, { ...opt, headers: { ...(opt.headers || {}), Authorization: `Bearer ${t.access}` } }); }
+    catch (e) { throw new Error(navigator.onLine === false ? '인터넷 연결 없음' : '드라이브 연결 실패 (네트워크)'); }
     if (res.status === 401) { localStorage.removeItem('mm.gtoken'); const e = new Error('다시 로그인이 필요합니다'); e.code = 401; throw e; }
+    if (res.status === 403 || res.status === 429) {
+      let reason = '', gm = '';
+      try { const j = await res.clone().json(); reason = j.error?.errors?.[0]?.reason || j.error?.status || ''; gm = j.error?.message || ''; } catch (e) { /* 무시 */ }
+      let m;
+      if (/accessNotConfigured|SERVICE_DISABLED/i.test(reason + gm)) m = 'Drive API가 꺼져 있음 (구글 클라우드에서 사용 설정 필요)';
+      else if (/insufficient|scope/i.test(reason + gm)) { localStorage.removeItem('mm.gtoken'); m = '드라이브 권한 체크 안 됨 · 다시 눌러 체크해 주세요'; }
+      else if (/rate|quota/i.test(reason + gm)) m = '요청이 많아 잠시 뒤 다시 시도';
+      else m = `구글 거부 ${res.status} ${reason}`.trim();
+      const e = new Error(m); e.code = res.status; throw e;
+    }
     return res;
   },
   /* 같은 이름 파일을 모두 찾음 (두 기기가 동시에 처음 연결하면 파일이 2개 생길 수 있음) */
@@ -214,7 +228,9 @@ const Sync = {
       localStorage.setItem('mm.syncLast', String(Date.now()));
       Sync.set('ok');
     } catch (e) {
-      if (e.code === 401) Sync.set('need'); else Sync.set('err', e.message && e.message.length < 30 ? e.message : '');
+      console.warn('sync', e);
+      Sync.lastErr = (e && e.message) || String(e);
+      if (e.code === 401) Sync.set('need'); else Sync.set('err', Sync.lastErr.length < 45 ? Sync.lastErr : Sync.lastErr.slice(0, 42) + '…');
     } finally {
       Sync.busy = false;
       if (Sync.again) { Sync.again = false; setTimeout(Sync.run, 500); }
@@ -245,6 +261,8 @@ const Sync = {
   },
   async tap() {
     if (!Sync.on()) { openHomeMenu(); return; }
+    if (Sync.st === 'err' && Sync.lastErr) toast('지난 실패 원인: ' + Sync.lastErr);
+    if (Sync.st === 'err') localStorage.removeItem('mm.gmod');
     if (!Sync.valid()) { try { Sync.set('busy'); await Sync.login(false); } catch (e) { Sync.set('need'); toast(e.message); return; } }
     await Sync.run();
   },
